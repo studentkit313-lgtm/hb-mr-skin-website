@@ -16,7 +16,6 @@ import {
 } from 'lucide-react';
 import { useCatalog } from '../context/CatalogContext';
 import {
-  ADMIN_EMAIL,
   Product,
   ProductFormInput,
   SiteSettings,
@@ -85,10 +84,10 @@ export function AdminPanelPage() {
     siteSettings,
     authLoading,
     isAdmin,
-    configuredAdminEmail,
-    user,
-    signOutAdmin,
-    updateAdminEmail,
+    adminUsername,
+    managedByEnv,
+    logoutAdmin,
+    updateAdminCredentials,
     saveProduct,
     deleteProduct,
     saveTestimonial,
@@ -128,9 +127,12 @@ export function AdminPanelPage() {
   } | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  // Admin Account (Direct Admin Email) Modal
+  // Admin Account (Username & Password) Modal
   const [accountModalOpen, setAccountModalOpen] = useState(false);
-  const [newAdminEmail, setNewAdminEmail] = useState('');
+  const [newUsername, setNewUsername] = useState('');
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
   const [savingAccount, setSavingAccount] = useState(false);
   const [accountModalMessage, setAccountModalMessage] = useState<{
     type: 'success' | 'error';
@@ -347,36 +349,55 @@ export function AdminPanelPage() {
   }
 
   async function handleLogout() {
-    await signOutAdmin();
+    await logoutAdmin();
     navigate('/admin-login', { replace: true });
   }
 
   function openAccountModal() {
     setAccountModalMessage(null);
-    setNewAdminEmail(configuredAdminEmail);
+    setNewUsername(adminUsername || '');
+    setCurrentPassword('');
+    setNewPassword('');
+    setConfirmNewPassword('');
     setAccountModalOpen(true);
   }
 
-  async function handleEmailChangeSubmit(e: React.FormEvent) {
+  async function handleCredentialsSubmit(e: React.FormEvent) {
     e.preventDefault();
     setAccountModalMessage(null);
+    if (newPassword && newPassword.length < 6) {
+      setAccountModalMessage({
+        type: 'error',
+        text: 'Kata sandi baru minimal harus 6 karakter.',
+      });
+      return;
+    }
+    if (newPassword && newPassword !== confirmNewPassword) {
+      setAccountModalMessage({
+        type: 'error',
+        text: 'Konfirmasi kata sandi baru tidak cocok.',
+      });
+      return;
+    }
     setSavingAccount(true);
     try {
-      const savedEmail = newAdminEmail.trim().toLowerCase();
-      const result = await updateAdminEmail(savedEmail);
+      await updateAdminCredentials({
+        currentPassword,
+        newUsername,
+        newPassword: newPassword || undefined,
+      });
       setAccountModalOpen(false);
-      if (result.signedOut) {
-        navigate('/admin-login', { replace: true });
-        return;
-      }
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmNewPassword('');
       setFeedback({
         type: 'success',
-        text: `Email admin berhasil diganti ke ${savedEmail}. Akun Google tersebut kini bisa langsung masuk tanpa perlu verifikasi email.`,
+        text: 'Username dan kata sandi admin berhasil diperbarui.',
       });
     } catch (err) {
       setAccountModalMessage({
         type: 'error',
-        text: formatAdminError(err, 'Gagal menyimpan email admin baru.'),
+        text: formatAdminError(err, 'Gagal memperbarui akun admin.'),
       });
     } finally {
       setSavingAccount(false);
@@ -467,7 +488,7 @@ export function AdminPanelPage() {
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
         <p className="text-xs text-[#7D495C] mb-4">
-          Masuk sebagai: <span className="font-semibold text-[#3E0F22]">{user?.email}</span>
+          Masuk sebagai: <span className="font-semibold text-[#3E0F22]">{adminUsername}</span>
         </p>
 
         {feedback && (
@@ -1396,7 +1417,7 @@ export function AdminPanelPage() {
           onClick={() => setAccountModalOpen(false)}
         >
           <div
-            className="bg-white rounded-2xl border border-[#F2DCE4] max-w-md w-full p-6 space-y-4"
+            className="bg-white rounded-2xl border border-[#F2DCE4] max-w-md w-full p-6 space-y-4 max-h-[92vh] overflow-y-auto"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between pb-3 border-b border-[#FBEFF3]">
@@ -1405,7 +1426,7 @@ export function AdminPanelPage() {
                   Pengaturan Akun Admin
                 </h3>
                 <p className="text-xs text-[#7D495C] mt-0.5">
-                  Sedang masuk: <strong className="text-[#3E0F22]">{user?.email}</strong>
+                  Sedang masuk: <strong className="text-[#3E0F22]">{adminUsername}</strong>
                 </p>
               </div>
               <button
@@ -1431,46 +1452,125 @@ export function AdminPanelPage() {
               </div>
             )}
 
-            <form onSubmit={handleEmailChangeSubmit} className="space-y-4">
-              <div>
-                <label
-                  htmlFor="new-admin-email"
-                  className="block text-xs font-medium text-[#3E0F22] mb-1.5"
-                >
-                  Email Google Admin Aktif
-                </label>
-                <input
-                  id="new-admin-email"
-                  type="email"
-                  required
-                  autoComplete="email"
-                  value={newAdminEmail}
-                  onChange={(e) => setNewAdminEmail(e.target.value)}
-                  placeholder="namaemail@gmail.com"
-                  className="w-full px-3.5 py-2.5 min-h-[46px] text-sm bg-[#FFF9FA] border border-[#F2DCE4] rounded-xl focus:outline-none focus:border-[#6B1F3A]"
-                />
-                <p className="text-xs text-[#7D495C] mt-2 leading-relaxed">
-                  Langsung aktif setelah disimpan tanpa perlu kirim email verifikasi. Login menggunakan keamanan akun Google sehingga tidak memerlukan kata sandi terpisah. Email pemilik utama (<strong>{ADMIN_EMAIL}</strong>) tetap aktif sebagai cadangan agar tidak terkunci.
+            {managedByEnv ? (
+              <div className="space-y-4">
+                <p className="text-xs text-[#7D495C] bg-[#FBEFF3] border border-[#F2DCE4] rounded-xl p-3.5 leading-relaxed">
+                  Username dan kata sandi saat ini diatur melalui <strong>Settings &rarr; Secrets</strong> (<strong>ADMIN_USERNAME</strong> dan <strong>ADMIN_PASSWORD</strong>). Ubah nilainya di sana untuk mengganti akses login.
                 </p>
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setAccountModalOpen(false)}
+                    className="px-5 py-2.5 min-h-[44px] text-sm font-semibold bg-[#6B1F3A] text-white rounded-xl hover:bg-[#3E0F22]"
+                  >
+                    Tutup
+                  </button>
+                </div>
               </div>
+            ) : (
+              <form onSubmit={handleCredentialsSubmit} className="space-y-4">
+                <div>
+                  <label
+                    htmlFor="new-admin-username"
+                    className="block text-xs font-medium text-[#3E0F22] mb-1.5"
+                  >
+                    Username Admin
+                  </label>
+                  <input
+                    id="new-admin-username"
+                    type="text"
+                    required
+                    minLength={3}
+                    maxLength={60}
+                    autoComplete="username"
+                    value={newUsername}
+                    onChange={(e) => setNewUsername(e.target.value)}
+                    placeholder="Contoh: admin"
+                    className="w-full px-3.5 py-2.5 min-h-[46px] text-sm bg-[#FFF9FA] border border-[#F2DCE4] rounded-xl focus:outline-none focus:border-[#6B1F3A]"
+                  />
+                </div>
 
-              <div className="flex items-center justify-end gap-3 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setAccountModalOpen(false)}
-                  className="px-4 py-2.5 min-h-[44px] text-sm font-medium bg-[#FFF9FA] border border-[#F2DCE4] text-[#7D495C] rounded-xl"
-                >
-                  Batal
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingAccount}
-                  className="px-5 py-2.5 min-h-[44px] text-sm font-semibold bg-[#6B1F3A] text-white rounded-xl hover:bg-[#3E0F22] disabled:opacity-60"
-                >
-                  {savingAccount ? 'Menyimpan...' : 'Simpan Email'}
-                </button>
-              </div>
-            </form>
+                <div>
+                  <label
+                    htmlFor="new-admin-password"
+                    className="block text-xs font-medium text-[#3E0F22] mb-1.5"
+                  >
+                    Kata Sandi Baru (kosongkan jika tidak ingin ganti)
+                  </label>
+                  <input
+                    id="new-admin-password"
+                    type="password"
+                    minLength={6}
+                    maxLength={128}
+                    autoComplete="new-password"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="Minimal 6 karakter"
+                    className="w-full px-3.5 py-2.5 min-h-[46px] text-sm bg-[#FFF9FA] border border-[#F2DCE4] rounded-xl focus:outline-none focus:border-[#6B1F3A]"
+                  />
+                </div>
+
+                {newPassword.length > 0 && (
+                  <div>
+                    <label
+                      htmlFor="confirm-new-admin-password"
+                      className="block text-xs font-medium text-[#3E0F22] mb-1.5"
+                    >
+                      Konfirmasi Kata Sandi Baru
+                    </label>
+                    <input
+                      id="confirm-new-admin-password"
+                      type="password"
+                      required
+                      minLength={6}
+                      maxLength={128}
+                      autoComplete="new-password"
+                      value={confirmNewPassword}
+                      onChange={(e) => setConfirmNewPassword(e.target.value)}
+                      placeholder="Ulangi kata sandi baru"
+                      className="w-full px-3.5 py-2.5 min-h-[46px] text-sm bg-[#FFF9FA] border border-[#F2DCE4] rounded-xl focus:outline-none focus:border-[#6B1F3A]"
+                    />
+                  </div>
+                )}
+
+                <div className="pt-2 border-t border-[#FBEFF3]">
+                  <label
+                    htmlFor="current-admin-password"
+                    className="block text-xs font-medium text-[#3E0F22] mb-1.5"
+                  >
+                    Kata Sandi Saat Ini (wajib untuk konfirmasi)
+                  </label>
+                  <input
+                    id="current-admin-password"
+                    type="password"
+                    required
+                    maxLength={128}
+                    autoComplete="current-password"
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    placeholder="Masukkan kata sandi saat ini"
+                    className="w-full px-3.5 py-2.5 min-h-[46px] text-sm bg-[#FFF9FA] border border-[#F2DCE4] rounded-xl focus:outline-none focus:border-[#6B1F3A]"
+                  />
+                </div>
+
+                <div className="flex items-center justify-end gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setAccountModalOpen(false)}
+                    className="px-4 py-2.5 min-h-[44px] text-sm font-medium bg-[#FFF9FA] border border-[#F2DCE4] text-[#7D495C] rounded-xl"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingAccount}
+                    className="px-5 py-2.5 min-h-[44px] text-sm font-semibold bg-[#6B1F3A] text-white rounded-xl hover:bg-[#3E0F22] disabled:opacity-60"
+                  >
+                    {savingAccount ? 'Menyimpan...' : 'Simpan Perubahan'}
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       )}

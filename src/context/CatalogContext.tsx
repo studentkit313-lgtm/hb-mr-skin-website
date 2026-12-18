@@ -1,32 +1,10 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  User,
-  onAuthStateChanged,
-  signInWithPopup,
-  signOut,
-} from 'firebase/auth';
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  getDocs,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where,
-  writeBatch,
-} from 'firebase/firestore';
-import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../firebase';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import {
   INITIAL_PRODUCTS,
   INITIAL_SITE_SETTINGS,
   INITIAL_TESTIMONIALS,
 } from '../data/initialCatalog';
 import {
-  ADMIN_EMAIL,
   Product,
   ProductFormInput,
   SiteSettings,
@@ -38,8 +16,13 @@ import {
   isSafeExternalUrl,
   isSafeImageSrc,
   sanitizeWhatsappNumber,
-  slugifyId,
 } from '../utils/formatters';
+
+interface UpdateCredentialsInput {
+  currentPassword: string;
+  newUsername: string;
+  newPassword?: string;
+}
 
 interface CatalogContextValue {
   products: Product[];
@@ -49,14 +32,16 @@ interface CatalogContextValue {
   siteSettings: SiteSettings;
   loading: boolean;
   authLoading: boolean;
-  user: User | null;
+  authConfigured: boolean | null;
+  managedByEnv: boolean;
+  adminUsername: string | null;
   isAdmin: boolean;
-  configuredAdminEmail: string;
   authError: string | null;
   clearAuthError: () => void;
-  signInWithGoogle: () => Promise<boolean>;
-  signOutAdmin: () => Promise<void>;
-  updateAdminEmail: (newEmail: string) => Promise<{ signedOut: boolean }>;
+  setupAdmin: (username: string, password: string) => Promise<boolean>;
+  loginAdmin: (username: string, password: string) => Promise<boolean>;
+  logoutAdmin: () => Promise<void>;
+  updateAdminCredentials: (input: UpdateCredentialsInput) => Promise<void>;
   saveProduct: (input: ProductFormInput, existingId?: string) => Promise<string>;
   deleteProduct: (productId: string) => Promise<void>;
   saveTestimonial: (input: TestimonialFormInput, existingId?: string) => Promise<string>;
@@ -180,689 +165,369 @@ function validateSiteSettingsInput(input: SiteSettings) {
   };
 }
 
-function getFirebaseErrorCode(err: unknown): string {
-  return typeof err === 'object' && err !== null && 'code' in err
-    ? String((err as { code: unknown }).code)
-    : '';
-}
-
-function mapFirebaseAuthError(err: unknown): string {
-  const code = getFirebaseErrorCode(err);
-  switch (code) {
-    case 'auth/popup-blocked':
-      return 'Jendela login Google diblokir oleh browser Anda. Izinkan pop-up untuk situs ini lalu klik tombol Masuk kembali.';
-    case 'auth/unauthorized-domain':
-      return 'Domain situs ini belum terdaftar untuk login Google.';
-    case 'auth/too-many-requests':
-      return 'Terlalu banyak percobaan masuk. Tunggu beberapa saat lalu coba lagi.';
-    case 'auth/network-request-failed':
-      return 'Koneksi internet bermasalah. Periksa jaringan Anda dan coba lagi.';
-    default:
-      return err instanceof Error ? err.message : 'Gagal masuk. Silakan coba lagi.';
-  }
-}
-
-type AdminCheckStatus = 'ok' | 'unverified' | 'not_admin';
-
-async function checkIsAuthorizedAdmin(firebaseUser: User): Promise<AdminCheckStatus> {
-  const emailLower = (
-    firebaseUser.email ||
-    firebaseUser.providerData?.find((p) => p.email)?.email ||
-    ''
-  )
-    .trim()
-    .toLowerCase();
-
-  if (!firebaseUser.emailVerified) {
-    return 'unverified';
-  }
-  if (emailLower === ADMIN_EMAIL.toLowerCase()) {
-    return 'ok';
-  }
+async function parseJsonSafe(res: Response): Promise<Record<string, unknown>> {
   try {
-    const accessSnap = await getDoc(doc(db, 'config', 'access'));
-    if (accessSnap.exists()) {
-      const configured = String(accessSnap.data()?.adminEmail || '').trim().toLowerCase();
-      if (configured && configured === emailLower) {
-        return 'ok';
-      }
-    }
+    const data = await res.json();
+    return typeof data === 'object' && data !== null ? (data as Record<string, unknown>) : {};
   } catch {
-    // Not authorized to read config/access
+    return {};
   }
-  try {
-    const adminSnap = await getDoc(doc(db, 'admins', firebaseUser.uid));
-    if (adminSnap.exists()) {
-      return 'ok';
-    }
-  } catch {
-    // Not listed in admins/{uid}
-  }
-  return 'not_admin';
-}
-
-function getUnauthorizedMessage(firebaseUser: User, status: AdminCheckStatus): string {
-  const selectedEmail =
-    firebaseUser.email ||
-    firebaseUser.providerData?.find((p) => p.email)?.email ||
-    'akun yang dipilih';
-  if (status === 'unverified') {
-    return `Email Google (${selectedEmail}) belum terverifikasi. Gunakan akun Google yang sudah terverifikasi.`;
-  }
-  return `Akun Google ${selectedEmail} belum terdaftar sebagai admin HB MR Skin. Klik "Masuk dengan Google" lagi lalu pilih akun admin yang benar.`;
 }
 
 export function CatalogProvider({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<User | null>(null);
-  const [isAdminRecordVerified, setIsAdminRecordVerified] = useState(false);
-  const [configuredAdminEmail, setConfiguredAdminEmail] = useState<string>(ADMIN_EMAIL);
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [adminUsername, setAdminUsername] = useState<string | null>(null);
+  const [authConfigured, setAuthConfigured] = useState<boolean | null>(null);
+  const [managedByEnv, setManagedByEnv] = useState(false);
   const [authLoading, setAuthLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  const [dbProducts, setDbProducts] = useState<Product[]>([]);
-  const [dbTestimonials, setDbTestimonials] = useState<Testimonial[]>([]);
+  const [allProducts, setAllProducts] = useState<Product[]>(INITIAL_PRODUCTS);
+  const [allTestimonials, setAllTestimonials] = useState<Testimonial[]>(INITIAL_TESTIMONIALS);
   const [siteSettings, setSiteSettings] = useState<SiteSettings>(INITIAL_SITE_SETTINGS);
-  const [isSeeded, setIsSeeded] = useState<boolean | null>(null);
   const [loading, setLoading] = useState(true);
-  const seedAttemptedRef = useRef(false);
 
-  const isAdmin = Boolean(user && user.emailVerified && isAdminRecordVerified);
+  const isAdmin = Boolean(authToken && adminUsername);
 
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
-      if (!firebaseUser) {
-        setIsAdminRecordVerified(false);
-        setConfiguredAdminEmail(ADMIN_EMAIL);
-        setUser(null);
-        setAuthLoading(false);
-        return;
+  const fetchPublicCatalog = useCallback(async () => {
+    try {
+      const res = await fetch('/api/catalog', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await parseJsonSafe(res);
+      if (Array.isArray(data.products)) {
+        setAllProducts(data.products as Product[]);
       }
-
-      const status = await checkIsAuthorizedAdmin(firebaseUser);
-      if (status === 'ok') {
-        setIsAdminRecordVerified(true);
-        setUser(firebaseUser);
-        setAuthLoading(false);
-        return;
+      if (Array.isArray(data.testimonials)) {
+        setAllTestimonials(data.testimonials as Testimonial[]);
       }
+      if (data.siteSettings && typeof data.siteSettings === 'object') {
+        setSiteSettings(data.siteSettings as SiteSettings);
+      }
+    } catch {
+      // Keep fallback data if request fails transiently
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
-      const errorMsg = getUnauthorizedMessage(firebaseUser, status);
-      await signOut(auth);
-      setIsAdminRecordVerified(false);
-      setUser(null);
-      setAuthError(errorMsg);
-      setAuthLoading(false);
+  const fetchAdminCatalog = useCallback(async (token: string) => {
+    const res = await fetch('/api/admin/catalog', {
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${token}` },
     });
-    return () => unsub();
-  }, []);
-
-  // Load configured active admin email once verified admin is signed in
-  useEffect(() => {
-    if (!isAdmin) return;
-    let active = true;
-    getDoc(doc(db, 'config', 'access'))
-      .then((snap) => {
-        if (!active) return;
-        const email = snap.exists() ? String(snap.data()?.adminEmail || '').trim().toLowerCase() : '';
-        setConfiguredAdminEmail(email || ADMIN_EMAIL);
-      })
-      .catch(() => {
-        if (active) setConfiguredAdminEmail(ADMIN_EMAIL);
-      });
-    return () => {
-      active = false;
-    };
-  }, [isAdmin]);
-
-  useEffect(() => {
-    let active = true;
-    getDoc(doc(db, 'meta', 'seed_v2'))
-      .then((snap) => {
-        if (active) {
-          setIsSeeded(snap.exists() && snap.data()?.seeded === true);
-        }
-      })
-      .catch(() => {
-        if (active) setIsSeeded(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [isAdmin]);
-
-  // Seed initial dataset once when verified admin first signs in
-  useEffect(() => {
-    if (!isAdmin || !user || seedAttemptedRef.current) return;
-    seedAttemptedRef.current = true;
-
-    (async () => {
-      try {
-        const seedDocRef = doc(db, 'meta', 'seed_v2');
-        const seedSnap = await getDoc(seedDocRef);
-        if (seedSnap.exists() && seedSnap.data()?.seeded === true) {
-          setIsSeeded(true);
-          return;
-        }
-
-        const existingProducts = await getDocs(collection(db, 'products'));
-        const existingTestimonials = await getDocs(collection(db, 'testimonials'));
-        const settingsSnap = await getDoc(doc(db, 'settings', 'site'));
-        const adminSnap = await getDoc(doc(db, 'admins', user.uid));
-
-        const isExactV2Product = (d: Record<string, unknown>) => {
-          const required = [
-            'name',
-            'category',
-            'price',
-            'weight',
-            'sizeInfo',
-            'benefits',
-            'usage',
-            'imageUrl',
-            'isFeatured',
-            'isActive',
-            'createdAt',
-            'updatedAt',
-          ];
-          const keys = Object.keys(d);
-          return (
-            keys.length === required.length &&
-            required.every((k) => k in d) &&
-            d.createdAt != null
-          );
-        };
-
-        const isExactV2Testimonial = (d: Record<string, unknown>) => {
-          const required = [
-            'customerName',
-            'city',
-            'content',
-            'isVisible',
-            'isExample',
-            'createdAt',
-            'updatedAt',
-          ];
-          const keys = Object.keys(d);
-          return (
-            keys.length === required.length &&
-            required.every((k) => k in d) &&
-            d.createdAt != null
-          );
-        };
-
-        // Clean up any legacy v1 or incomplete documents before batch commit
-        for (const prodDoc of existingProducts.docs) {
-          const data = prodDoc.data();
-          if (!isExactV2Product(data)) {
-            await deleteDoc(doc(db, 'products', prodDoc.id));
-            const matchingInit = INITIAL_PRODUCTS.find((p) => p.id === prodDoc.id);
-            const migrated = matchingInit || {
-              name: String(data.name || 'Produk'),
-              category: String(data.category || 'Lainnya'),
-              price: Number(data.price || 0),
-              weight: data.weightGrams ? String(data.weightGrams) : '-',
-              sizeInfo: String(data.sizeInfo || '-'),
-              benefits: String(data.benefits || '-'),
-              usage: String(data.usage || '-'),
-              imageUrl: String(data.imageUrl || INITIAL_PRODUCTS[0].imageUrl),
-              isFeatured: Boolean(data.isFeatured),
-              isActive: Boolean(data.isActive),
-            };
-            await setDoc(doc(db, 'products', prodDoc.id), {
-              name: migrated.name,
-              category: migrated.category,
-              price: migrated.price,
-              weight: migrated.weight,
-              sizeInfo: migrated.sizeInfo,
-              benefits: migrated.benefits,
-              usage: migrated.usage,
-              imageUrl: migrated.imageUrl,
-              isFeatured: migrated.isFeatured,
-              isActive: migrated.isActive,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-          }
-        }
-
-        for (const testDoc of existingTestimonials.docs) {
-          const data = testDoc.data();
-          if (!isExactV2Testimonial(data)) {
-            await deleteDoc(doc(db, 'testimonials', testDoc.id));
-            await setDoc(doc(db, 'testimonials', testDoc.id), {
-              customerName: String(data.customerName || 'Pelanggan'),
-              city: String(data.city || 'Palangkaraya'),
-              content: String(data.content || '-'),
-              isVisible: Boolean(data.isVisible),
-              isExample: Boolean(data.isExample),
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-          }
-        }
-
-        const batch = writeBatch(db);
-
-        if (existingProducts.empty) {
-          for (const item of INITIAL_PRODUCTS) {
-            batch.set(doc(db, 'products', item.id), {
-              name: item.name,
-              category: item.category,
-              price: item.price,
-              weight: item.weight,
-              sizeInfo: item.sizeInfo,
-              benefits: item.benefits,
-              usage: item.usage,
-              imageUrl: item.imageUrl,
-              isFeatured: item.isFeatured,
-              isActive: item.isActive,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-          }
-        }
-
-        if (existingTestimonials.empty) {
-          for (const item of INITIAL_TESTIMONIALS) {
-            batch.set(doc(db, 'testimonials', item.id), {
-              customerName: item.customerName,
-              city: item.city,
-              content: item.content,
-              isVisible: item.isVisible,
-              isExample: item.isExample,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-          }
-        }
-
-        if (!settingsSnap.exists()) {
-          batch.set(doc(db, 'settings', 'site'), {
-            ...INITIAL_SITE_SETTINGS,
-            updatedAt: serverTimestamp(),
-          });
-        }
-
-        batch.set(seedDocRef, {
-          seeded: true,
-          seededAt: serverTimestamp(),
-        });
-
-        if (!adminSnap.exists() && user.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase()) {
-          batch.set(doc(db, 'admins', user.uid), {
-            email: user.email || ADMIN_EMAIL,
-            role: 'admin',
-            createdAt: serverTimestamp(),
-          });
-        }
-
-        await batch.commit();
-        setIsSeeded(true);
-      } catch (err) {
-        console.error('Seed initialization warning:', err);
-      }
-    })();
-  }, [isAdmin, user]);
-
-  // Listen to public Site Settings (logo, WhatsApp, TikTok, Instagram)
-  useEffect(() => {
-    const unsubSettings = onSnapshot(
-      doc(db, 'settings', 'site'),
-      (snap) => {
-        if (snap.exists()) {
-          const data = snap.data();
-          setSiteSettings({
-            logoUrl: String(data.logoUrl || ''),
-            whatsappNumber: String(
-              data.whatsappNumber || INITIAL_SITE_SETTINGS.whatsappNumber,
-            ),
-            tiktokUrl: String(data.tiktokUrl ?? INITIAL_SITE_SETTINGS.tiktokUrl),
-            instagramUrl: String(data.instagramUrl ?? INITIAL_SITE_SETTINGS.instagramUrl),
-            updatedAt: data.updatedAt,
-          });
-        }
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.GET, 'settings/site');
-      },
-    );
-    return () => unsubSettings();
-  }, []);
-
-  // Real-time Products & Testimonials Subscriptions
-  useEffect(() => {
-    if (authLoading) return;
-
-    setLoading(true);
-    let productsLoaded = false;
-    let testimonialsLoaded = false;
-
-    const markLoaded = () => {
-      if (productsLoaded && testimonialsLoaded) {
-        setLoading(false);
-      }
-    };
-
-    const productsQuery = isAdmin
-      ? collection(db, 'products')
-      : query(collection(db, 'products'), where('isActive', '==', true));
-
-    const testimonialsQuery = isAdmin
-      ? collection(db, 'testimonials')
-      : query(collection(db, 'testimonials'), where('isVisible', '==', true));
-
-    const unsubProducts = onSnapshot(
-      productsQuery,
-      (snapshot) => {
-        const list: Product[] = snapshot.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            name: String(data.name || ''),
-            category: String(data.category || ''),
-            price: Number(data.price || 0),
-            weight: String(data.weight || '-'),
-            sizeInfo: String(data.sizeInfo || '-'),
-            benefits: String(data.benefits || '-'),
-            usage: String(data.usage || '-'),
-            imageUrl: String(data.imageUrl || ''),
-            isFeatured: Boolean(data.isFeatured),
-            isActive: Boolean(data.isActive),
-            createdAt: data.createdAt,
-            updatedAt: data.updatedAt,
-          };
-        });
-        setDbProducts(list);
-        productsLoaded = true;
-        markLoaded();
-      },
-      (error) => {
-        productsLoaded = true;
-        markLoaded();
-        handleFirestoreError(error, OperationType.LIST, 'products');
-      },
-    );
-
-    const unsubTestimonials = onSnapshot(
-      testimonialsQuery,
-      (snapshot) => {
-        const list: Testimonial[] = snapshot.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            customerName: String(data.customerName || ''),
-            city: String(data.city || '-'),
-            content: String(data.content || ''),
-            isVisible: Boolean(data.isVisible),
-            isExample: Boolean(data.isExample),
-            createdAt: data.createdAt,
-            updatedAt: data.updatedAt,
-          };
-        });
-        setDbTestimonials(list);
-        testimonialsLoaded = true;
-        markLoaded();
-      },
-      (error) => {
-        testimonialsLoaded = true;
-        markLoaded();
-        handleFirestoreError(error, OperationType.LIST, 'testimonials');
-      },
-    );
-
-    return () => {
-      unsubProducts();
-      unsubTestimonials();
-    };
-  }, [authLoading, isAdmin]);
-
-  const allProducts = useMemo(() => {
-    if (isSeeded === false && dbProducts.length === 0) {
-      return INITIAL_PRODUCTS;
+    if (res.status === 401) {
+      setAuthToken(null);
+      setAdminUsername(null);
+      throw new Error('Sesi admin sudah berakhir. Silakan login kembali.');
     }
-    return dbProducts;
-  }, [dbProducts, isSeeded]);
-
-  const products = useMemo(() => {
-    return allProducts.filter((p) => p.isActive);
-  }, [allProducts]);
-
-  const allTestimonials = useMemo(() => {
-    if (isSeeded === false && dbTestimonials.length === 0) {
-      return INITIAL_TESTIMONIALS;
+    const data = await parseJsonSafe(res);
+    if (!res.ok) {
+      throw new Error(typeof data.error === 'string' ? data.error : 'Gagal memuat data admin.');
     }
-    return dbTestimonials;
-  }, [dbTestimonials, isSeeded]);
-
-  const testimonials = useMemo(() => {
-    return allTestimonials.filter((t) => t.isVisible);
-  }, [allTestimonials]);
-
-  const clearAuthError = useCallback(() => {
-    setAuthError(null);
+    if (Array.isArray(data.products)) {
+      setAllProducts(data.products as Product[]);
+    }
+    if (Array.isArray(data.testimonials)) {
+      setAllTestimonials(data.testimonials as Testimonial[]);
+    }
+    if (data.siteSettings && typeof data.siteSettings === 'object') {
+      setSiteSettings(data.siteSettings as SiteSettings);
+    }
+    if (typeof data.username === 'string') {
+      setAdminUsername(data.username);
+    }
+    setManagedByEnv(Boolean(data.managedByEnv));
   }, []);
 
-  const signInWithGoogle = useCallback(async () => {
-    setAuthError(null);
+  const fetchAuthStatus = useCallback(async () => {
     try {
-      const cred = await signInWithPopup(auth, googleProvider);
-      const status = await checkIsAuthorizedAdmin(cred.user);
-      if (status !== 'ok') {
-        const errorMsg = getUnauthorizedMessage(cred.user, status);
-        await signOut(auth);
-        setAuthError(errorMsg);
-        return false;
+      const res = await fetch('/api/auth/status', { cache: 'no-store' });
+      if (!res.ok) {
+        setAuthConfigured(true);
+        return;
       }
-      setUser(cred.user);
-      setIsAdminRecordVerified(true);
+      const data = await parseJsonSafe(res);
+      setAuthConfigured(Boolean(data.configured));
+      setManagedByEnv(Boolean(data.managedByEnv));
+    } catch {
+      setAuthConfigured(true);
+    } finally {
       setAuthLoading(false);
-      return true;
-    } catch (err) {
-      const code = getFirebaseErrorCode(err);
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchPublicCatalog();
+    void fetchAuthStatus();
+  }, [fetchPublicCatalog, fetchAuthStatus]);
+
+  const products = useMemo(() => allProducts.filter((p) => p.isActive), [allProducts]);
+  const testimonials = useMemo(
+    () => allTestimonials.filter((t) => t.isVisible),
+    [allTestimonials],
+  );
+
+  const clearAuthError = useCallback(() => setAuthError(null), []);
+
+  const setupAdmin = useCallback(
+    async (username: string, password: string) => {
+      setAuthError(null);
+      const trimmedUser = username.trim();
+      if (!trimmedUser || !password) {
+        setAuthError('Username dan kata sandi wajib diisi.');
         return false;
       }
-      setAuthError(mapFirebaseAuthError(err));
-      return false;
-    }
-  }, []);
+      try {
+        const res = await fetch('/api/auth/setup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: trimmedUser, password }),
+        });
+        const data = await parseJsonSafe(res);
+        if (!res.ok) {
+          if (res.status === 409) {
+            setAuthConfigured(true);
+          }
+          setAuthError(typeof data.error === 'string' ? data.error : 'Gagal membuat akun admin.');
+          return false;
+        }
+        const token = typeof data.token === 'string' ? data.token : null;
+        const user = typeof data.username === 'string' ? data.username : trimmedUser;
+        if (!token) {
+          setAuthError('Respon server tidak valid.');
+          return false;
+        }
+        await fetchAdminCatalog(token);
+        setAuthToken(token);
+        setAdminUsername(user);
+        setAuthConfigured(true);
+        setManagedByEnv(Boolean(data.managedByEnv));
+        return true;
+      } catch (err) {
+        setAuthToken(null);
+        setAdminUsername(null);
+        setAuthError(
+          err instanceof Error && err.message
+            ? err.message
+            : 'Tidak dapat terhubung ke server. Silakan coba lagi.',
+        );
+        return false;
+      }
+    },
+    [fetchAdminCatalog],
+  );
 
-  const signOutAdmin = useCallback(async () => {
+  const loginAdmin = useCallback(
+    async (username: string, password: string) => {
+      setAuthError(null);
+      const trimmedUser = username.trim();
+      if (!trimmedUser || !password) {
+        setAuthError('Username dan kata sandi wajib diisi.');
+        return false;
+      }
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: trimmedUser, password }),
+        });
+        const data = await parseJsonSafe(res);
+        if (!res.ok) {
+          if (res.status === 409) {
+            setAuthConfigured(false);
+          }
+          setAuthError(
+            typeof data.error === 'string' ? data.error : 'Username atau kata sandi salah.',
+          );
+          return false;
+        }
+        const token = typeof data.token === 'string' ? data.token : null;
+        const user = typeof data.username === 'string' ? data.username : trimmedUser;
+        if (!token) {
+          setAuthError('Respon server tidak valid.');
+          return false;
+        }
+        await fetchAdminCatalog(token);
+        setAuthToken(token);
+        setAdminUsername(user);
+        setAuthConfigured(true);
+        setManagedByEnv(Boolean(data.managedByEnv));
+        return true;
+      } catch (err) {
+        setAuthToken(null);
+        setAdminUsername(null);
+        setAuthError(
+          err instanceof Error && err.message
+            ? err.message
+            : 'Tidak dapat terhubung ke server. Silakan coba lagi.',
+        );
+        return false;
+      }
+    },
+    [fetchAdminCatalog],
+  );
+
+  const logoutAdmin = useCallback(async () => {
+    const token = authToken;
+    setAuthToken(null);
+    setAdminUsername(null);
     setAuthError(null);
-    await signOut(auth);
-  }, []);
-
-  const updateAdminEmail = useCallback(async (newEmail: string) => {
-    const currentUser = auth.currentUser;
-    if (!currentUser || !currentUser.email) {
-      throw new Error('Sesi admin tidak ditemukan.');
-    }
-    const cleanEmail = newEmail.trim().toLowerCase();
-    if (!cleanEmail || cleanEmail.length < 5 || cleanEmail.length > 150 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      throw new Error('Format alamat email tidak valid.');
-    }
-    const path = 'config/access';
-    try {
-      await setDoc(doc(db, 'config', 'access'), {
-        adminEmail: cleanEmail,
-        updatedAt: serverTimestamp(),
-      });
-      setConfiguredAdminEmail(cleanEmail);
-      const currentEmail = currentUser.email.toLowerCase();
-      const isOwnerBackup = currentEmail === ADMIN_EMAIL.toLowerCase();
-      if (!isOwnerBackup && cleanEmail !== currentEmail) {
-        await signOut(auth);
-        return { signedOut: true };
-      }
-      return { signedOut: false };
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, path);
-    }
-  }, []);
-
-  const saveProduct = useCallback(async (input: ProductFormInput, existingId?: string) => {
-    const clean = validateProductInput(input);
-    const baseId = existingId || slugifyId(clean.name);
-    let targetId = baseId;
-    try {
-      if (existingId) {
-        const ref = doc(db, 'products', existingId);
-        const snap = await getDoc(ref);
-        const data = snap.exists() ? snap.data() : null;
-        const expectedKeys = [
-          'name',
-          'category',
-          'price',
-          'weight',
-          'sizeInfo',
-          'benefits',
-          'usage',
-          'imageUrl',
-          'isFeatured',
-          'isActive',
-          'createdAt',
-          'updatedAt',
-        ];
-        const isValidExisting =
-          data !== null &&
-          Object.keys(data).length === expectedKeys.length &&
-          expectedKeys.every((k) => k in data) &&
-          data.createdAt != null;
-
-        if (!data) {
-          await setDoc(ref, {
-            ...clean,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } else if (!isValidExisting) {
-          await deleteDoc(ref);
-          await setDoc(ref, {
-            ...clean,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          await updateDoc(ref, {
-            ...clean,
-            updatedAt: serverTimestamp(),
-          });
-        }
-      } else {
-        const existingSnap = await getDoc(doc(db, 'products', targetId));
-        if (existingSnap.exists()) {
-          targetId = `${baseId}-${Date.now().toString(36)}`;
-        }
-        await setDoc(doc(db, 'products', targetId), {
-          ...clean,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
+    if (token) {
+      try {
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
         });
+      } catch {
+        // Ignore network errors on logout
       }
-      return targetId;
-    } catch (err) {
-      handleFirestoreError(
-        err,
-        existingId ? OperationType.UPDATE : OperationType.CREATE,
-        `products/${targetId}`,
-      );
     }
-  }, []);
+    await fetchPublicCatalog();
+  }, [authToken, fetchPublicCatalog]);
 
-  const deleteProduct = useCallback(async (productId: string) => {
-    const path = `products/${productId}`;
-    try {
-      await deleteDoc(doc(db, 'products', productId));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, path);
-    }
-  }, []);
-
-  const saveTestimonial = useCallback(async (input: TestimonialFormInput, existingId?: string) => {
-    const clean = validateTestimonialInput(input);
-    const baseId = existingId || slugifyId(clean.customerName);
-    let targetId = baseId;
-    try {
-      if (existingId) {
-        const ref = doc(db, 'testimonials', existingId);
-        const snap = await getDoc(ref);
-        const data = snap.exists() ? snap.data() : null;
-        const expectedKeys = [
-          'customerName',
-          'city',
-          'content',
-          'isVisible',
-          'isExample',
-          'createdAt',
-          'updatedAt',
-        ];
-        const isValidExisting =
-          data !== null &&
-          Object.keys(data).length === expectedKeys.length &&
-          expectedKeys.every((k) => k in data) &&
-          data.createdAt != null;
-
-        if (!data) {
-          await setDoc(ref, {
-            ...clean,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } else if (!isValidExisting) {
-          await deleteDoc(ref);
-          await setDoc(ref, {
-            ...clean,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          await updateDoc(ref, {
-            ...clean,
-            updatedAt: serverTimestamp(),
-          });
-        }
-      } else {
-        const existingSnap = await getDoc(doc(db, 'testimonials', targetId));
-        if (existingSnap.exists()) {
-          targetId = `${baseId}-${Date.now().toString(36)}`;
-        }
-        await setDoc(doc(db, 'testimonials', targetId), {
-          ...clean,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+  const authorizedFetch = useCallback(
+    async (url: string, options: RequestInit = {}) => {
+      if (!authToken) {
+        throw new Error('Sesi admin tidak aktif. Silakan login kembali.');
       }
-      return targetId;
-    } catch (err) {
-      handleFirestoreError(
-        err,
-        existingId ? OperationType.UPDATE : OperationType.CREATE,
-        `testimonials/${targetId}`,
-      );
-    }
-  }, []);
+      const headers = new Headers(options.headers);
+      headers.set('Authorization', `Bearer ${authToken}`);
+      if (options.body && !headers.has('Content-Type')) {
+        headers.set('Content-Type', 'application/json');
+      }
+      const res = await fetch(url, { ...options, headers });
+      const data = await parseJsonSafe(res);
+      if (res.status === 401) {
+        setAuthToken(null);
+        setAdminUsername(null);
+        throw new Error(
+          typeof data.error === 'string'
+            ? data.error
+            : 'Sesi admin sudah berakhir. Silakan login kembali.',
+        );
+      }
+      if (!res.ok) {
+        throw new Error(typeof data.error === 'string' ? data.error : 'Permintaan gagal diproses.');
+      }
+      return data;
+    },
+    [authToken],
+  );
 
-  const deleteTestimonial = useCallback(async (testimonialId: string) => {
-    const path = `testimonials/${testimonialId}`;
-    try {
-      await deleteDoc(doc(db, 'testimonials', testimonialId));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, path);
-    }
-  }, []);
-
-  const saveSiteSettings = useCallback(async (input: SiteSettings) => {
-    const clean = validateSiteSettingsInput(input);
-    const path = 'settings/site';
-    try {
-      await setDoc(doc(db, 'settings', 'site'), {
-        ...clean,
-        updatedAt: serverTimestamp(),
+  const updateAdminCredentials = useCallback(
+    async (input: UpdateCredentialsInput) => {
+      if (!authToken) {
+        throw new Error('Sesi admin tidak aktif. Silakan login kembali.');
+      }
+      const res = await fetch('/api/auth/credentials', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          currentPassword: input.currentPassword,
+          newUsername: input.newUsername.trim(),
+          newPassword: input.newPassword || '',
+        }),
       });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, path);
-    }
-  }, []);
+      const data = await parseJsonSafe(res);
+      if (!res.ok) {
+        throw new Error(
+          typeof data.error === 'string' ? data.error : 'Gagal memperbarui akun admin.',
+        );
+      }
+      if (typeof data.token === 'string') {
+        setAuthToken(data.token);
+      }
+      if (typeof data.username === 'string') {
+        setAdminUsername(data.username);
+      }
+    },
+    [authToken],
+  );
+
+  const saveProduct = useCallback(
+    async (input: ProductFormInput, existingId?: string) => {
+      const clean = validateProductInput(input);
+      const url = existingId
+        ? `/api/admin/products/${encodeURIComponent(existingId)}`
+        : '/api/admin/products';
+      const data = await authorizedFetch(url, {
+        method: existingId ? 'PUT' : 'POST',
+        body: JSON.stringify(clean),
+      });
+      const saved = data.product as Product | undefined;
+      if (saved) {
+        setAllProducts((prev) => {
+          const exists = prev.some((p) => p.id === saved.id);
+          return exists ? prev.map((p) => (p.id === saved.id ? saved : p)) : [...prev, saved];
+        });
+        return saved.id;
+      }
+      if (authToken) await fetchAdminCatalog(authToken);
+      return existingId || '';
+    },
+    [authorizedFetch, authToken, fetchAdminCatalog],
+  );
+
+  const deleteProduct = useCallback(
+    async (productId: string) => {
+      await authorizedFetch(`/api/admin/products/${encodeURIComponent(productId)}`, {
+        method: 'DELETE',
+      });
+      setAllProducts((prev) => prev.filter((p) => p.id !== productId));
+    },
+    [authorizedFetch],
+  );
+
+  const saveTestimonial = useCallback(
+    async (input: TestimonialFormInput, existingId?: string) => {
+      const clean = validateTestimonialInput(input);
+      const url = existingId
+        ? `/api/admin/testimonials/${encodeURIComponent(existingId)}`
+        : '/api/admin/testimonials';
+      const data = await authorizedFetch(url, {
+        method: existingId ? 'PUT' : 'POST',
+        body: JSON.stringify(clean),
+      });
+      const saved = data.testimonial as Testimonial | undefined;
+      if (saved) {
+        setAllTestimonials((prev) => {
+          const exists = prev.some((t) => t.id === saved.id);
+          return exists ? prev.map((t) => (t.id === saved.id ? saved : t)) : [...prev, saved];
+        });
+        return saved.id;
+      }
+      if (authToken) await fetchAdminCatalog(authToken);
+      return existingId || '';
+    },
+    [authorizedFetch, authToken, fetchAdminCatalog],
+  );
+
+  const deleteTestimonial = useCallback(
+    async (testimonialId: string) => {
+      await authorizedFetch(`/api/admin/testimonials/${encodeURIComponent(testimonialId)}`, {
+        method: 'DELETE',
+      });
+      setAllTestimonials((prev) => prev.filter((t) => t.id !== testimonialId));
+    },
+    [authorizedFetch],
+  );
+
+  const saveSiteSettings = useCallback(
+    async (input: SiteSettings) => {
+      const clean = validateSiteSettingsInput(input);
+      const data = await authorizedFetch('/api/admin/settings', {
+        method: 'PUT',
+        body: JSON.stringify(clean),
+      });
+      if (data.siteSettings && typeof data.siteSettings === 'object') {
+        setSiteSettings(data.siteSettings as SiteSettings);
+      }
+    },
+    [authorizedFetch],
+  );
 
   const value: CatalogContextValue = {
     products,
@@ -872,14 +537,16 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
     siteSettings,
     loading,
     authLoading,
-    user,
+    authConfigured,
+    managedByEnv,
+    adminUsername,
     isAdmin,
-    configuredAdminEmail,
     authError,
     clearAuthError,
-    signInWithGoogle,
-    signOutAdmin,
-    updateAdminEmail,
+    setupAdmin,
+    loginAdmin,
+    logoutAdmin,
+    updateAdminCredentials,
     saveProduct,
     deleteProduct,
     saveTestimonial,

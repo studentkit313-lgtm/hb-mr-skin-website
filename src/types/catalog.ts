@@ -1,5 +1,3 @@
-export const ADMIN_EMAIL = 'studentkit313@gmail.com';
-
 export const STORE_DEFAULTS = {
   brandName: 'HB MR Skin',
   location: 'Palangkaraya, Kalimantan',
