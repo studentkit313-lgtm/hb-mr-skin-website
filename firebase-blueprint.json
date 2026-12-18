@@ -218,6 +218,27 @@
         }
       },
       "required": ["email", "role", "createdAt"]
+    },
+    "AdminAccess": {
+      "title": "AdminAccess",
+      "description": "Konfigurasi email admin aktif yang dapat diubah langsung oleh admin",
+      "type": "object",
+      "properties": {
+        "adminEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Alamat email Google admin tambahan/aktif",
+          "minLength": 5,
+          "maxLength": 150,
+          "pattern": "^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan email admin"
+        }
+      },
+      "required": ["adminEmail", "updatedAt"]
     }
   },
   "firestore": {
@@ -240,6 +261,10 @@
     "/admins/{adminId}": {
       "schema": { "$ref": "#/entities/AdminUser" },
       "description": "Daftar UID admin terotorisasi"
+    },
+    "/config/{configId}": {
+      "schema": { "$ref": "#/entities/AdminAccess" },
+      "description": "Konfigurasi internal akses admin (hanya dapat dibaca dan diubah oleh admin)"
     }
   }
 }

@@ -1,18 +1,9 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  EmailAuthProvider,
   User,
-  linkWithCredential,
   onAuthStateChanged,
-  reauthenticateWithCredential,
-  reauthenticateWithPopup,
-  sendEmailVerification,
-  sendPasswordResetEmail,
-  signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
-  updatePassword,
-  verifyBeforeUpdateEmail,
 } from 'firebase/auth';
 import {
   collection,
@@ -60,18 +51,12 @@ interface CatalogContextValue {
   authLoading: boolean;
   user: User | null;
   isAdmin: boolean;
-  needsVerification: boolean;
-  hasPasswordProvider: boolean;
-  hasGoogleProvider: boolean;
+  configuredAdminEmail: string;
   authError: string | null;
   clearAuthError: () => void;
-  signInWithEmail: (email: string, password: string) => Promise<boolean>;
   signInWithGoogle: () => Promise<boolean>;
   signOutAdmin: () => Promise<void>;
-  resendAdminVerification: () => Promise<void>;
-  changeAdminPassword: (newPassword: string, currentPassword?: string) => Promise<void>;
-  changeAdminEmail: (newEmail: string, currentPassword?: string) => Promise<void>;
-  sendAdminResetEmail: (email: string) => Promise<void>;
+  updateAdminEmail: (newEmail: string) => Promise<{ signedOut: boolean }>;
   saveProduct: (input: ProductFormInput, existingId?: string) => Promise<string>;
   deleteProduct: (productId: string) => Promise<void>;
   saveTestimonial: (input: TestimonialFormInput, existingId?: string) => Promise<string>;
@@ -195,22 +180,21 @@ function validateSiteSettingsInput(input: SiteSettings) {
   };
 }
 
+function getFirebaseErrorCode(err: unknown): string {
+  return typeof err === 'object' && err !== null && 'code' in err
+    ? String((err as { code: unknown }).code)
+    : '';
+}
+
 function mapFirebaseAuthError(err: unknown): string {
-  const code =
-    typeof err === 'object' && err !== null && 'code' in err
-      ? String((err as { code: unknown }).code)
-      : '';
+  const code = getFirebaseErrorCode(err);
   switch (code) {
-    case 'auth/invalid-credential':
-    case 'auth/wrong-password':
-    case 'auth/user-not-found':
-      return 'Email atau kata sandi salah, atau kata sandi belum dipasang. Jika sebelumnya Anda masuk menggunakan Google, silakan klik "Masuk dengan Akun Google Admin" di bawah lalu pasang kata sandi Anda di Panel Admin.';
-    case 'auth/invalid-email':
-      return 'Format alamat email tidak valid.';
+    case 'auth/popup-blocked':
+      return 'Jendela login Google diblokir oleh browser Anda. Izinkan pop-up untuk situs ini lalu klik tombol Masuk kembali.';
+    case 'auth/unauthorized-domain':
+      return 'Domain situs ini belum terdaftar untuk login Google.';
     case 'auth/too-many-requests':
-      return 'Terlalu banyak percobaan masuk. Tunggu beberapa menit sebelum mencoba lagi.';
-    case 'auth/operation-not-allowed':
-      return 'Metode masuk Email & Kata Sandi belum diaktifkan di Firebase Console. Anda masih bisa masuk lewat Google di bawah, atau aktifkan Email/Password di Firebase Console.';
+      return 'Terlalu banyak percobaan masuk. Tunggu beberapa saat lalu coba lagi.';
     case 'auth/network-request-failed':
       return 'Koneksi internet bermasalah. Periksa jaringan Anda dan coba lagi.';
     default:
@@ -218,9 +202,60 @@ function mapFirebaseAuthError(err: unknown): string {
   }
 }
 
+type AdminCheckStatus = 'ok' | 'unverified' | 'not_admin';
+
+async function checkIsAuthorizedAdmin(firebaseUser: User): Promise<AdminCheckStatus> {
+  const emailLower = (
+    firebaseUser.email ||
+    firebaseUser.providerData?.find((p) => p.email)?.email ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+
+  if (!firebaseUser.emailVerified) {
+    return 'unverified';
+  }
+  if (emailLower === ADMIN_EMAIL.toLowerCase()) {
+    return 'ok';
+  }
+  try {
+    const accessSnap = await getDoc(doc(db, 'config', 'access'));
+    if (accessSnap.exists()) {
+      const configured = String(accessSnap.data()?.adminEmail || '').trim().toLowerCase();
+      if (configured && configured === emailLower) {
+        return 'ok';
+      }
+    }
+  } catch {
+    // Not authorized to read config/access
+  }
+  try {
+    const adminSnap = await getDoc(doc(db, 'admins', firebaseUser.uid));
+    if (adminSnap.exists()) {
+      return 'ok';
+    }
+  } catch {
+    // Not listed in admins/{uid}
+  }
+  return 'not_admin';
+}
+
+function getUnauthorizedMessage(firebaseUser: User, status: AdminCheckStatus): string {
+  const selectedEmail =
+    firebaseUser.email ||
+    firebaseUser.providerData?.find((p) => p.email)?.email ||
+    'akun yang dipilih';
+  if (status === 'unverified') {
+    return `Email Google (${selectedEmail}) belum terverifikasi. Gunakan akun Google yang sudah terverifikasi.`;
+  }
+  return `Akun Google ${selectedEmail} belum terdaftar sebagai admin HB MR Skin. Klik "Masuk dengan Google" lagi lalu pilih akun admin yang benar.`;
+}
+
 export function CatalogProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [isAdminRecordVerified, setIsAdminRecordVerified] = useState(false);
+  const [configuredAdminEmail, setConfiguredAdminEmail] = useState<string>(ADMIN_EMAIL);
   const [authLoading, setAuthLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -233,60 +268,51 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
 
   const isAdmin = Boolean(user && user.emailVerified && isAdminRecordVerified);
 
-  const needsVerification = Boolean(
-    user &&
-      user.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase() &&
-      !user.emailVerified,
-  );
-
-  const hasPasswordProvider = Boolean(
-    user?.providerData?.some((provider) => provider.providerId === 'password'),
-  );
-
-  const hasGoogleProvider = Boolean(
-    user?.providerData?.some((provider) => provider.providerId === 'google.com'),
-  );
-
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
       if (!firebaseUser) {
         setIsAdminRecordVerified(false);
+        setConfiguredAdminEmail(ADMIN_EMAIL);
         setUser(null);
         setAuthLoading(false);
         return;
       }
 
-      const emailLower = firebaseUser.email?.toLowerCase() || '';
-      if (emailLower === ADMIN_EMAIL.toLowerCase()) {
-        setIsAdminRecordVerified(firebaseUser.emailVerified);
+      const status = await checkIsAuthorizedAdmin(firebaseUser);
+      if (status === 'ok') {
+        setIsAdminRecordVerified(true);
         setUser(firebaseUser);
         setAuthLoading(false);
         return;
       }
 
-      // Check Firestore /admins/{uid} to support admin accounts whose email was updated
-      if (firebaseUser.emailVerified) {
-        try {
-          const adminSnap = await getDoc(doc(db, 'admins', firebaseUser.uid));
-          if (adminSnap.exists()) {
-            setIsAdminRecordVerified(true);
-            setUser(firebaseUser);
-            setAuthLoading(false);
-            return;
-          }
-        } catch {
-          // Denied or missing admin document -> reject below
-        }
-      }
-
+      const errorMsg = getUnauthorizedMessage(firebaseUser, status);
       await signOut(auth);
       setIsAdminRecordVerified(false);
       setUser(null);
-      setAuthError('Akun tersebut tidak memiliki akses admin HB MR Skin.');
+      setAuthError(errorMsg);
       setAuthLoading(false);
     });
     return () => unsub();
   }, []);
+
+  // Load configured active admin email once verified admin is signed in
+  useEffect(() => {
+    if (!isAdmin) return;
+    let active = true;
+    getDoc(doc(db, 'config', 'access'))
+      .then((snap) => {
+        if (!active) return;
+        const email = snap.exists() ? String(snap.data()?.adminEmail || '').trim().toLowerCase() : '';
+        setConfiguredAdminEmail(email || ADMIN_EMAIL);
+      })
+      .catch(() => {
+        if (active) setConfiguredAdminEmail(ADMIN_EMAIL);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isAdmin]);
 
   useEffect(() => {
     let active = true;
@@ -462,7 +488,7 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
           seededAt: serverTimestamp(),
         });
 
-        if (!adminSnap.exists()) {
+        if (!adminSnap.exists() && user.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase()) {
           batch.set(doc(db, 'admins', user.uid), {
             email: user.email || ADMIN_EMAIL,
             role: 'admin',
@@ -612,73 +638,27 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
     return allTestimonials.filter((t) => t.isVisible);
   }, [allTestimonials]);
 
-  const clearAuthError = useCallback(() => setAuthError(null), []);
-
-  const signInWithEmail = useCallback(async (email: string, password: string) => {
+  const clearAuthError = useCallback(() => {
     setAuthError(null);
-    const trimmedEmail = email.trim().toLowerCase();
-    if (!trimmedEmail || !password) {
-      setAuthError('Email dan kata sandi wajib diisi.');
-      return false;
-    }
-    try {
-      const cred = await signInWithEmailAndPassword(auth, trimmedEmail, password);
-      const isBootstrap = cred.user.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase();
-      if (!isBootstrap) {
-        let hasAdminDoc = false;
-        if (cred.user.emailVerified) {
-          try {
-            const snap = await getDoc(doc(db, 'admins', cred.user.uid));
-            hasAdminDoc = snap.exists();
-          } catch {
-            hasAdminDoc = false;
-          }
-        }
-        if (!hasAdminDoc) {
-          await signOut(auth);
-          setAuthError('Email tersebut bukan akun admin HB MR Skin.');
-          return false;
-        }
-      } else if (!cred.user.emailVerified) {
-        setAuthError(
-          'Email admin belum terverifikasi. Klik "Kirim Email Verifikasi" di bawah, buka tautan di kotak masuk Anda, lalu muat ulang dan masuk kembali.',
-        );
-        return false;
-      }
-      return true;
-    } catch (err) {
-      setAuthError(mapFirebaseAuthError(err));
-      return false;
-    }
   }, []);
 
   const signInWithGoogle = useCallback(async () => {
     setAuthError(null);
     try {
       const cred = await signInWithPopup(auth, googleProvider);
-      const emailLower = cred.user.email?.toLowerCase() || '';
-      if (emailLower !== ADMIN_EMAIL.toLowerCase()) {
-        let hasAdminDoc = false;
-        if (cred.user.emailVerified) {
-          try {
-            const snap = await getDoc(doc(db, 'admins', cred.user.uid));
-            hasAdminDoc = snap.exists();
-          } catch {
-            hasAdminDoc = false;
-          }
-        }
-        if (!hasAdminDoc) {
-          await signOut(auth);
-          setAuthError('Akun Google tersebut tidak memiliki akses admin HB MR Skin.');
-          return false;
-        }
+      const status = await checkIsAuthorizedAdmin(cred.user);
+      if (status !== 'ok') {
+        const errorMsg = getUnauthorizedMessage(cred.user, status);
+        await signOut(auth);
+        setAuthError(errorMsg);
+        return false;
       }
+      setUser(cred.user);
+      setIsAdminRecordVerified(true);
+      setAuthLoading(false);
       return true;
     } catch (err) {
-      const code =
-        typeof err === 'object' && err !== null && 'code' in err
-          ? String((err as { code: unknown }).code)
-          : '';
+      const code = getFirebaseErrorCode(err);
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         return false;
       }
@@ -692,165 +672,32 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
     await signOut(auth);
   }, []);
 
-  const resendAdminVerification = useCallback(async () => {
-    if (!auth.currentUser) {
-      throw new Error('Tidak ada sesi aktif.');
+  const updateAdminEmail = useCallback(async (newEmail: string) => {
+    const currentUser = auth.currentUser;
+    if (!currentUser || !currentUser.email) {
+      throw new Error('Sesi admin tidak ditemukan.');
     }
-    await sendEmailVerification(auth.currentUser);
-  }, []);
-
-  const ensureAdminRecordExists = useCallback(async (currentUser: User) => {
-    const adminRef = doc(db, 'admins', currentUser.uid);
-    const snap = await getDoc(adminRef);
-    if (!snap.exists()) {
-      await setDoc(adminRef, {
-        email: currentUser.email || ADMIN_EMAIL,
-        role: 'admin',
-        createdAt: serverTimestamp(),
+    const cleanEmail = newEmail.trim().toLowerCase();
+    if (!cleanEmail || cleanEmail.length < 5 || cleanEmail.length > 150 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      throw new Error('Format alamat email tidak valid.');
+    }
+    const path = 'config/access';
+    try {
+      await setDoc(doc(db, 'config', 'access'), {
+        adminEmail: cleanEmail,
+        updatedAt: serverTimestamp(),
       });
+      setConfiguredAdminEmail(cleanEmail);
+      const currentEmail = currentUser.email.toLowerCase();
+      const isOwnerBackup = currentEmail === ADMIN_EMAIL.toLowerCase();
+      if (!isOwnerBackup && cleanEmail !== currentEmail) {
+        await signOut(auth);
+        return { signedOut: true };
+      }
+      return { signedOut: false };
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, path);
     }
-  }, []);
-
-  const changeAdminPassword = useCallback(
-    async (newPassword: string, currentPassword?: string) => {
-      const currentUser = auth.currentUser;
-      if (!currentUser || !currentUser.email) {
-        throw new Error('Sesi admin tidak ditemukan.');
-      }
-      if (newPassword.length < 6) {
-        throw new Error('Kata sandi baru minimal harus 6 karakter.');
-      }
-
-      const alreadyHasPassword = currentUser.providerData.some(
-        (p) => p.providerId === 'password',
-      );
-      const canGoogleReauth = currentUser.providerData.some(
-        (p) => p.providerId === 'google.com',
-      );
-
-      if (currentPassword && alreadyHasPassword) {
-        try {
-          await reauthenticateWithCredential(
-            currentUser,
-            EmailAuthProvider.credential(currentUser.email, currentPassword),
-          );
-        } catch {
-          throw new Error('Kata sandi saat ini tidak sesuai.');
-        }
-      }
-
-      try {
-        if (!alreadyHasPassword) {
-          await linkWithCredential(
-            currentUser,
-            EmailAuthProvider.credential(currentUser.email, newPassword),
-          );
-        } else {
-          await updatePassword(currentUser, newPassword);
-        }
-      } catch (err) {
-        const code =
-          typeof err === 'object' && err !== null && 'code' in err
-            ? String((err as { code: unknown }).code)
-            : '';
-        if (code === 'auth/operation-not-allowed') {
-          throw new Error(
-            'Penyedia login Email/Password belum diaktifkan di Firebase Console. Aktifkan terlebih dahulu di menu Authentication > Sign-in method > Email/Password.',
-          );
-        }
-        if (code === 'auth/requires-recent-login') {
-          if (canGoogleReauth && !currentPassword) {
-            await reauthenticateWithPopup(currentUser, googleProvider);
-            if (!alreadyHasPassword) {
-              await linkWithCredential(
-                currentUser,
-                EmailAuthProvider.credential(currentUser.email, newPassword),
-              );
-            } else {
-              await updatePassword(currentUser, newPassword);
-            }
-            return;
-          }
-          throw new Error(
-            'Demi keamanan, masukkan kata sandi saat ini atau keluar lalu masuk kembali terlebih dahulu.',
-          );
-        }
-        throw err;
-      }
-    },
-    [],
-  );
-
-  const changeAdminEmail = useCallback(
-    async (newEmail: string, currentPassword?: string) => {
-      const currentUser = auth.currentUser;
-      if (!currentUser || !currentUser.email) {
-        throw new Error('Sesi admin tidak ditemukan.');
-      }
-      const cleanEmail = newEmail.trim().toLowerCase();
-      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-        throw new Error('Format email baru tidak valid.');
-      }
-      if (cleanEmail === currentUser.email.toLowerCase()) {
-        throw new Error('Email baru sama dengan email admin saat ini.');
-      }
-
-      // Ensure /admins/{uid} exists so changing email preserves admin authorization
-      await ensureAdminRecordExists(currentUser);
-
-      const alreadyHasPassword = currentUser.providerData.some(
-        (p) => p.providerId === 'password',
-      );
-      const canGoogleReauth = currentUser.providerData.some(
-        (p) => p.providerId === 'google.com',
-      );
-
-      if (currentPassword && alreadyHasPassword) {
-        try {
-          await reauthenticateWithCredential(
-            currentUser,
-            EmailAuthProvider.credential(currentUser.email, currentPassword),
-          );
-        } catch {
-          throw new Error('Kata sandi saat ini tidak sesuai.');
-        }
-      }
-
-      try {
-        await verifyBeforeUpdateEmail(currentUser, cleanEmail);
-      } catch (err) {
-        const code =
-          typeof err === 'object' && err !== null && 'code' in err
-            ? String((err as { code: unknown }).code)
-            : '';
-        if (code === 'auth/requires-recent-login') {
-          if (canGoogleReauth && !currentPassword) {
-            await reauthenticateWithPopup(currentUser, googleProvider);
-            await verifyBeforeUpdateEmail(currentUser, cleanEmail);
-            return;
-          }
-          throw new Error(
-            'Demi keamanan, masukkan kata sandi saat ini atau keluar lalu masuk kembali sebelum mengubah email.',
-          );
-        }
-        if (code === 'auth/email-already-in-use') {
-          throw new Error('Email tersebut sudah terdaftar pada akun lain.');
-        }
-        if (code === 'auth/invalid-email') {
-          throw new Error('Format alamat email baru tidak valid.');
-        }
-        throw err;
-      }
-    },
-    [ensureAdminRecordExists],
-  );
-
-  const sendAdminResetEmail = useCallback(async (email: string) => {
-    const target = email.trim().toLowerCase();
-    if (!target || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(target)) {
-      throw new Error('Masukkan alamat email admin yang valid.');
-    }
-    await sendPasswordResetEmail(auth, target);
   }, []);
 
   const saveProduct = useCallback(async (input: ProductFormInput, existingId?: string) => {
@@ -1027,18 +874,12 @@ export function CatalogProvider({ children }: { children: React.ReactNode }) {
     authLoading,
     user,
     isAdmin,
-    needsVerification,
-    hasPasswordProvider,
-    hasGoogleProvider,
+    configuredAdminEmail,
     authError,
     clearAuthError,
-    signInWithEmail,
     signInWithGoogle,
     signOutAdmin,
-    resendAdminVerification,
-    changeAdminPassword,
-    changeAdminEmail,
-    sendAdminResetEmail,
+    updateAdminEmail,
     saveProduct,
     deleteProduct,
     saveTestimonial,

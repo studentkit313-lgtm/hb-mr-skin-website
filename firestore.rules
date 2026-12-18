@@ -30,13 +30,19 @@ service cloud.firestore {
     }
 
     function isBootstrappedAdmin() {
-      return isVerifiedUser() && request.auth.token.email == 'studentkit313@gmail.com';
+      return isVerifiedUser() && request.auth.token.email.lower() == 'studentkit313@gmail.com';
+    }
+
+    function isConfiguredAdminEmail() {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/config/access)
+        && get(/databases/$(database)/documents/config/access).data.adminEmail.lower() == request.auth.token.email.lower();
     }
 
     function isAdmin() {
-      return isBootstrappedAdmin() || (
-        isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-      );
+      return isBootstrappedAdmin()
+        || (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)))
+        || isConfiguredAdminEmail();
     }
 
     // --- Entity Validation Blueprints ---
@@ -110,6 +116,16 @@ service cloud.firestore {
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 150
         && data.role == 'admin'
         && data.createdAt is timestamp;
+    }
+
+    function isValidAdminAccess(data) {
+      return data.keys().hasAll(['adminEmail', 'updatedAt'])
+        && data.keys().hasOnly(['adminEmail', 'updatedAt'])
+        && data.adminEmail is string
+        && data.adminEmail.size() >= 5
+        && data.adminEmail.size() <= 150
+        && data.adminEmail.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$')
+        && data.updatedAt is timestamp;
     }
 
     // --- Collection Rules ---
@@ -200,6 +216,26 @@ service cloud.firestore {
         && isValidAdminUser(incoming())
         && incoming().createdAt == request.time;
       allow update: if false;
+      allow delete: if false;
+    }
+
+    // Internal admin access config (stores active editable Google admin email)
+    match /config/{configId} {
+      allow get: if isSignedIn() && isValidId(configId) && configId == 'access' && isAdmin();
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(configId)
+        && configId == 'access'
+        && isValidAdminAccess(incoming())
+        && incoming().updatedAt == request.time
+        && isAdmin();
+      allow update: if isSignedIn()
+        && isValidId(configId)
+        && configId == 'access'
+        && isValidAdminAccess(incoming())
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['adminEmail', 'updatedAt'])
+        && isAdmin();
       allow delete: if false;
     }
   }
