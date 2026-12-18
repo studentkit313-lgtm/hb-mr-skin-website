@@ -1,0 +1,245 @@
+{
+  "entities": {
+    "Product": {
+      "title": "Product",
+      "description": "Skincare product item in the HB MR Skin catalog",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Nama produk skincare",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "description": "Kategori produk",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "price": {
+          "type": "number",
+          "description": "Harga produk dalam Rupiah (0 jika hubungi admin)"
+        },
+        "weight": {
+          "type": "string",
+          "description": "Berat produk dalam gram (angka atau '-' jika belum diisi)",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "sizeInfo": {
+          "type": "string",
+          "description": "Ukuran atau isi bersih produk (misal: 100 ml, 80 gram, atau '-')",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "benefits": {
+          "type": "string",
+          "description": "Keunggulan produk (atau '-' jika belum dilengkapi)",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "usage": {
+          "type": "string",
+          "description": "Cara penggunaan produk (atau '-' jika belum dilengkapi)",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "imageUrl": {
+          "type": "string",
+          "description": "Path lokal, URL foto, atau Data URL terkompresi",
+          "minLength": 1,
+          "maxLength": 500000
+        },
+        "isFeatured": {
+          "type": "boolean",
+          "description": "Menandai produk unggulan yang tampil di Beranda"
+        },
+        "isActive": {
+          "type": "boolean",
+          "description": "Status aktif produk di katalog publik"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembuatan dokumen"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan terakhir"
+        }
+      },
+      "required": [
+        "name",
+        "category",
+        "price",
+        "weight",
+        "sizeInfo",
+        "benefits",
+        "usage",
+        "imageUrl",
+        "isFeatured",
+        "isActive",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Testimonial": {
+      "title": "Testimonial",
+      "description": "Customer testimonial for HB MR Skin",
+      "type": "object",
+      "properties": {
+        "customerName": {
+          "type": "string",
+          "description": "Nama customer",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "city": {
+          "type": "string",
+          "description": "Kota asal customer",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "content": {
+          "type": "string",
+          "description": "Isi testimoni customer",
+          "minLength": 2,
+          "maxLength": 1000
+        },
+        "isVisible": {
+          "type": "boolean",
+          "description": "Apakah ditampilkan di website publik"
+        },
+        "isExample": {
+          "type": "boolean",
+          "description": "Menandai data contoh awal agar mudah diganti admin"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembuatan testimoni"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan testimoni"
+        }
+      },
+      "required": [
+        "customerName",
+        "city",
+        "content",
+        "isVisible",
+        "isExample",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SiteSettings": {
+      "title": "SiteSettings",
+      "description": "Pengaturan situs publik HB MR Skin (logo, nomor WhatsApp, TikTok, Instagram)",
+      "type": "object",
+      "properties": {
+        "logoUrl": {
+          "type": "string",
+          "description": "Data URL atau URL logo (kosong jika menggunakan logo teks)",
+          "maxLength": 500000
+        },
+        "whatsappNumber": {
+          "type": "string",
+          "description": "Nomor WhatsApp format internasional tanpa + (misal 6285646838569)",
+          "minLength": 8,
+          "maxLength": 20,
+          "pattern": "^[0-9]{8,20}$"
+        },
+        "tiktokUrl": {
+          "type": "string",
+          "description": "Tautan profil TikTok resmi",
+          "maxLength": 300
+        },
+        "instagramUrl": {
+          "type": "string",
+          "description": "Tautan profil Instagram resmi",
+          "maxLength": 300
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan pengaturan situs"
+        }
+      },
+      "required": [
+        "logoUrl",
+        "whatsappNumber",
+        "tiktokUrl",
+        "instagramUrl",
+        "updatedAt"
+      ]
+    },
+    "CatalogMeta": {
+      "title": "CatalogMeta",
+      "description": "Catalog initialization metadata",
+      "type": "object",
+      "properties": {
+        "seeded": {
+          "type": "boolean",
+          "description": "Menandai apakah katalog awal sudah diisi ke Firestore"
+        },
+        "seededAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu inisialisasi katalog"
+        }
+      },
+      "required": ["seeded", "seededAt"]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized admin profile record",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "description": "Email admin",
+          "maxLength": 150
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"],
+          "description": "Peran pengguna",
+          "maxLength": 20
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pencatatan admin"
+        }
+      },
+      "required": ["email", "role", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Koleksi produk skincare HB MR Skin"
+    },
+    "/testimonials/{testimonialId}": {
+      "schema": { "$ref": "#/entities/Testimonial" },
+      "description": "Koleksi testimoni pelanggan HB MR Skin"
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/SiteSettings" },
+      "description": "Pengaturan situs publik (logo, WhatsApp, TikTok, Instagram)"
+    },
+    "/meta/{metaId}": {
+      "schema": { "$ref": "#/entities/CatalogMeta" },
+      "description": "Dokumen status inisialisasi katalog"
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Daftar UID admin terotorisasi"
+    }
+  }
+}

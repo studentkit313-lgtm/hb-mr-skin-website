@@ -1,0 +1,206 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default-Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'studentkit313@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // --- Entity Validation Blueprints ---
+    function isValidProduct(data) {
+      return data.keys().hasAll([
+          'name', 'category', 'price', 'weight', 'sizeInfo',
+          'benefits', 'usage', 'imageUrl', 'isFeatured', 'isActive',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'name', 'category', 'price', 'weight', 'sizeInfo',
+          'benefits', 'usage', 'imageUrl', 'isFeatured', 'isActive',
+          'createdAt', 'updatedAt'
+        ])
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 120
+        && data.category is string && data.category.size() >= 2 && data.category.size() <= 60
+        && data.price is number && data.price >= 0 && data.price <= 100000000
+        && data.weight is string && data.weight.size() >= 1 && data.weight.size() <= 30
+        && data.sizeInfo is string && data.sizeInfo.size() >= 1 && data.sizeInfo.size() <= 60
+        && data.benefits is string && data.benefits.size() >= 1 && data.benefits.size() <= 2000
+        && data.usage is string && data.usage.size() >= 1 && data.usage.size() <= 2000
+        && data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 500000
+        && data.isFeatured is bool
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTestimonial(data) {
+      return data.keys().hasAll([
+          'customerName', 'city', 'content', 'isVisible', 'isExample',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'customerName', 'city', 'content', 'isVisible', 'isExample',
+          'createdAt', 'updatedAt'
+        ])
+        && data.customerName is string && data.customerName.size() >= 2 && data.customerName.size() <= 100
+        && data.city is string && data.city.size() >= 1 && data.city.size() <= 80
+        && data.content is string && data.content.size() >= 2 && data.content.size() <= 1000
+        && data.isVisible is bool
+        && data.isExample is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSiteSettings(data) {
+      return data.keys().hasAll([
+          'logoUrl', 'whatsappNumber', 'tiktokUrl', 'instagramUrl', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'logoUrl', 'whatsappNumber', 'tiktokUrl', 'instagramUrl', 'updatedAt'
+        ])
+        && data.logoUrl is string && data.logoUrl.size() <= 500000
+        && data.whatsappNumber is string && data.whatsappNumber.size() >= 8 && data.whatsappNumber.size() <= 20 && data.whatsappNumber.matches('^[0-9]{8,20}$')
+        && data.tiktokUrl is string && data.tiktokUrl.size() <= 300
+        && data.instagramUrl is string && data.instagramUrl.size() <= 300
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCatalogMeta(data) {
+      return data.keys().hasAll(['seeded', 'seededAt'])
+        && data.keys().hasOnly(['seeded', 'seededAt'])
+        && data.seeded is bool
+        && data.seededAt is timestamp;
+    }
+
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['email', 'role', 'createdAt'])
+        && data.keys().hasOnly(['email', 'role', 'createdAt'])
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 150
+        && data.role == 'admin'
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // Products: Public can only read active products; Admin has full CRUD
+    match /products/{productId} {
+      allow get: if isValidId(productId) && ((resource != null && existing().isActive == true) || isAdmin());
+      allow list: if existing().isActive == true || isBootstrappedAdmin();
+      allow create: if isAdmin()
+        && isValidId(productId)
+        && isValidProduct(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(productId)
+        && isValidProduct(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'category', 'price', 'weight', 'sizeInfo',
+          'benefits', 'usage', 'imageUrl', 'isFeatured', 'isActive',
+          'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(productId);
+    }
+
+    // Testimonials: Public can only read visible testimonials; Admin has full CRUD
+    match /testimonials/{testimonialId} {
+      allow get: if isValidId(testimonialId) && ((resource != null && existing().isVisible == true) || isAdmin());
+      allow list: if existing().isVisible == true || isBootstrappedAdmin();
+      allow create: if isAdmin()
+        && isValidId(testimonialId)
+        && isValidTestimonial(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(testimonialId)
+        && isValidTestimonial(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'customerName', 'city', 'content', 'isVisible', 'isExample',
+          'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(testimonialId);
+    }
+
+    // Settings: Public can read site settings (logo, WhatsApp, social links); only Admin can write
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && settingId == 'site';
+      allow create: if isAdmin()
+        && isValidId(settingId)
+        && settingId == 'site'
+        && isValidSiteSettings(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(settingId)
+        && settingId == 'site'
+        && isValidSiteSettings(incoming())
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'logoUrl', 'whatsappNumber', 'tiktokUrl', 'instagramUrl', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Meta: Tracks initial seeding state
+    match /meta/{metaId} {
+      allow get: if isValidId(metaId);
+      allow create: if isAdmin()
+        && isValidId(metaId)
+        && isValidCatalogMeta(incoming())
+        && incoming().seededAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(metaId)
+        && isValidCatalogMeta(incoming())
+        && incoming().seededAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['seeded', 'seededAt']);
+      allow delete: if false;
+    }
+
+    // Admins: Strictly isolated to verified admin only
+    match /admins/{adminId} {
+      allow get: if isAdmin() && isValidId(adminId);
+      allow list: if false;
+      allow create: if isBootstrappedAdmin()
+        && isValidId(adminId)
+        && isValidAdminUser(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}

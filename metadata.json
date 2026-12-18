@@ -1,0 +1,6 @@
+{
+  "name": "HB MR Skin — Katalog Skincare Resmi",
+  "description": "Katalog produk skincare resmi HB MR Skin Palangkaraya, Kalimantan. Informasi harga, ukuran, keunggulan, dan cara penggunaan lengkap dengan pemesanan langsung via WhatsApp.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
